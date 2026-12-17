@@ -32,6 +32,7 @@ Cura resolves them in the order material quality > material > global quality > d
 | cool_fan_speed_min / max, cool_min_layer_time(_fan_speed_max) | Autofan* (Z-Suite ramps fan by layer time) |
 | adhesion_type = raft, raft_* speeds/layers/spacing, raft_base_thickness, raft_margin, raft_surface_margin | RB_/RG_/RS_/R2_ fields, RB_Height (= RaftPlatformGap), RB_RG_Enlarge, RS_Enlarge |
 | raft_airgap, layer_0_z_overlap | FL_ModelSpace, FL_SecondLayerLower |
+| Top-surface fan (no Cura setting; applied by the `.zcodex2` writer) | VT_FanSpeed: Z-Suite switches the fan to this speed for every top-skin move and back to the layer-time speed afterwards (100% for Z-ABS, 40% for Z-PLA). Cura has one fan speed per layer, so the writer marks each SKIN section that sits on sparse infill or on top skin as top skin and runs it at VT_FanSpeed. Bottom skin keeps Cura's speed, and a fan switched off in Cura stays off. |
 | cool_fan_speed_0 (formula: FL_FanSpeed on a raft, else 0), raft_fan_speed, cool_fan_full_layer = 2 | FL_FanSpeed, Raft_FanSpeed (Z-Suite cools the first model layer on the raft hard so the raft peels off) |
 | raft_interface_thickness, raft_surface_thickness | RB_RaftDefaultHeight |
 | raft_base_flow | RB_Feed / (0.8 mm line x RB_Height): Z-Suite's base layer is laid heavy enough to squash into the perforated plate |

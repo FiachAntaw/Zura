@@ -145,6 +145,28 @@ class ClassicZCodeTests(unittest.TestCase):
         z = [C.decode_axes(a[1:]) for op, a in cmds if op == C.Op.PRINT_MOVE and C.decode_axes(a[1:]).get("Z")]
         self.assertTrue(all(m["Z"] == m["Z2"] for m in z))  # the M300's second Z motor has the same steps
 
+    def test_top_skin_gets_zsuite_top_fan(self):
+        """Skin printed over sparse infill runs at Z-Suite's VT_FanSpeed; bottom skin keeps Cura's fan."""
+        def layer(n, kind, y0):
+            out = [f";LAYER:{n}", f"G0 X0 Y{y0} Z{0.2 * (n + 1):.1f}", f";TYPE:{kind}"]
+            out += [f"G1 X10 Y{y0 + i * 0.4:.1f} E0.4" for i in range(10)]
+            return out
+        g = [";LAYER_COUNT:4", "M83", "M106 S51"] + layer(0, "SKIN", 0) + layer(1, "SKIN", 0) + layer(2, "FILL", 0) + layer(3, "SKIN", 0)
+        r = translate(g, Options(top_skin_fan_pct=100))
+        fans, layer_n = [], None
+        cmds = list(C.iter_commands(r.data))
+        for op, a in cmds:
+            if op == C.Op.LAYER:
+                layer_n = struct.unpack("<i", a[:4])[0]
+            elif op == C.Op.PRINT_MOVE and "Fan2" in C.decode_axes(a[1:]):
+                fans.append((layer_n, C.decode_axes(a[1:])["Fan2"]))
+        self.assertEqual(fans, [(3, 255), (3, 51)])  # the M106 before layer 0 is part of Cura's start code
+        self.assertEqual(r.command_count, len(cmds))
+        # A fan Cura switched off stays off.
+        off = translate(["M83", "M107"] + layer(0, "FILL", 0) + layer(1, "SKIN", 0), Options(top_skin_fan_pct=100))
+        self.assertNotIn(255, {C.decode_axes(a[1:]).get("Fan2") for op, a in C.iter_commands(off.data)
+                               if op == C.Op.PRINT_MOVE})
+
     def test_fan_commands_move_15_moves_later(self):
         from zcodex.classic_gcode import move_fan_commands
         fan = C.print_move(255, fan2=255)

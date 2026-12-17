@@ -43,6 +43,9 @@ class Options:
     raft: bool = False
     end_lift_mm: float = 1.0
     max_z_mm: float = 180.0
+    # Z-Suite cools top surfaces harder than the rest of the layer (VT_FanSpeed, 0-100 %).
+    # None leaves Cura's fan alone.
+    top_skin_fan_pct: Optional[float] = None
 
 
 @dataclass
@@ -95,6 +98,15 @@ class Translator:
         self.layer_frames: List[tuple] = []   # (index in out, Cura layer number)
         self.old_z = 0.0
         self.extruder_reselected = False
+        # Top-skin fan: Cura tags top and bottom skin alike as SKIN, so each SKIN section is classified
+        # by what was printed under it on the previous layer (sparse infill or top skin -> top surface).
+        self.cura_type = ""
+        self.cura_fan = 0                     # last fan speed Cura asked for (0-255)
+        self.cells_prev = {}                  # (cell) -> kind on the previous model layer
+        self.cells_cur = {}
+        self.section_start = None             # index in out where the current SKIN section starts
+        self.section_votes = [0, 0]           # [bottom, top] sample counts
+        self.section_fans = []                # indices of Cura fan commands inside the section
 
     # -- helpers -----------------------------------------------------------------
     def emit(self, cmd: bytes) -> None:
@@ -172,7 +184,10 @@ class Translator:
             return
         if text.startswith("LAYER:"):
             self._start()
+            self._close_skin_section()
             n = int(text[6:])
+            if n != self.layer:
+                self.cells_prev, self.cells_cur = self.cells_cur, {}
             self.layer = n
             self.min_layer = min(self.min_layer, n)
             first_of_layer = n not in self.layers_seen
@@ -192,7 +207,14 @@ class Translator:
             self.layer_count = int(text[12:])
         elif text.startswith("TYPE:"):
             name = text[5:].strip()
+            self._close_skin_section()
             self.type = TYPE_MAP.get(name, T.UNKNOWN)
+            self.cura_type = name
+            if name == "SKIN" and self.o.top_skin_fan_pct is not None and (self.layer or 0) > 0:
+                self.section_start = len(self.out)
+                self.emit(b"")  # placeholder for the top-skin fan command, filled in by _close_skin_section
+                self.section_votes = [0, 0]
+                self.section_fans = []
             if self.layer is not None and self.layer < 0:
                 self.type = T.RAFT_BOTTOM if self.layer == self.min_layer else T.RAFT
         elif text.startswith("RAFT_"):
@@ -242,12 +264,13 @@ class Translator:
                     self.emit(C.wait_for_heating())
         elif head in ("M0", "M1", "M25", "M601"):
             self.pause_pending = True  # a bare pause command: pause before the next layer
-        elif head == "M106":
+        elif head in ("M106", "M107"):
+            speed = int(max(0, min(255, words.get("S", 255)))) if head == "M106" else 0
+            self.cura_fan = speed
             if self.started:
-                self.emit(C.print_move(T.UNKNOWN, fan2=int(max(0, min(255, words.get("S", 255))))))
-        elif head == "M107":
-            if self.started:
-                self.emit(C.print_move(T.UNKNOWN, fan2=0))
+                if self.section_start is not None:
+                    self.section_fans.append(len(self.out))
+                self.emit(C.print_move(T.UNKNOWN, fan2=speed))
         # Homing, G28/G29, M84 etc. are replaced by the Zortrax start/end sequence.
 
     def move(self, rapid: bool, w: dict) -> None:
@@ -275,6 +298,7 @@ class Translator:
         if "Z" in w and um(nz) != um(self.z):
             axes["z"] = um(nz)
         self.old_z = self.z
+        ox, oy = self.x, self.y
         self.x, self.y, self.z = nx, ny, nz
         self._feed()
         if de and not axes:
@@ -282,6 +306,8 @@ class Translator:
             self.retracted_mm += -de
             self.emit(C.print_move(kind, e=um(de)))
         elif de > 0:
+            if self.layer is not None and self.layer >= 0:
+                self._mark_cells(ox, oy, nx, ny)
             self.filament_mm += de
             self.emit(C.print_move(self.type, e=um(de), **axes))
             self._grow_bbox(nx, ny, nz)
@@ -292,6 +318,45 @@ class Translator:
                 self._jump(axes)
             else:
                 self._jump(axes)
+
+    CELL_MM = 1.0
+
+    def _mark_cells(self, x0: float, y0: float, x1: float, y1: float) -> None:
+        """Record which coarse cells this layer's extrusion covers, and vote on the SKIN section's kind."""
+        kind = {"FILL": "fill", "SKIN": "skin"}.get(self.cura_type, "other")
+        steps = max(1, int(math.hypot(x1 - x0, y1 - y0) / (self.CELL_MM / 2)))
+        voting = self.section_start is not None
+        for i in range(steps + 1):
+            cx = int((x0 + (x1 - x0) * i / steps) // self.CELL_MM)
+            cy = int((y0 + (y1 - y0) * i / steps) // self.CELL_MM)
+            cell = (cx, cy)
+            if voting:
+                below = self.cells_prev.get(cell)
+                top = below == "fill" or below == "top"
+                self.section_votes[1 if top else 0] += 1
+                self.cells_cur[cell] = "top" if top else "skin"
+            elif kind == "fill":
+                self.cells_cur[cell] = "fill"
+            else:
+                self.cells_cur.setdefault(cell, kind)
+
+    def _close_skin_section(self) -> None:
+        """At the end of a SKIN section that sits on infill or top skin, run the fan at Z-Suite's
+        top-surface speed for it (as Z-Suite does for VisibleTopInfill), then restore Cura's speed.
+        A fan Cura has switched off stays off."""
+        start, self.section_start = self.section_start, None
+        if start is None:
+            return
+        bottom, top = self.section_votes
+        if top <= bottom or not self.cura_fan:
+            return
+        fan = int(round(max(0.0, min(100.0, self.o.top_skin_fan_pct)) * 255 / 100))
+        if fan == self.cura_fan:
+            return
+        for idx in self.section_fans:
+            self.out[idx] = C.print_move(T.UNKNOWN, fan2=fan)
+        self.out[start] = C.print_move(T.UNKNOWN, fan2=fan)
+        self.emit(C.print_move(T.UNKNOWN, fan2=self.cura_fan))
 
     def _jump(self, axes: dict) -> None:
         """Travel. Z-Suite never combines Z with X/Y in one jump: lift first, or lower after moving."""
@@ -331,6 +396,7 @@ class Translator:
 
     def finish(self) -> Result:
         self._start()
+        self._close_skin_section()
         self._renumber_layers()
         lift = min(self.o.max_z_mm, self.z + self.o.end_lift_mm)
         self.emit(C.set_feedrate(4800))
@@ -345,7 +411,7 @@ class Translator:
         bbox[5] = max(bbox[5], um(lift))
         layers = sorted(self.layers_seen) or [0]
         return Result(
-            data=b"".join(self.out), command_count=len(self.out), bbox=bbox,
+            data=b"".join(self.out), command_count=sum(1 for c in self.out if c), bbox=bbox,
             layers=len(layers), min_layer=layers[0], max_layer=layers[-1],
             filament_mm=self.filament_mm, print_time_s=self.print_time_s,
             progress_usage_mm=self.progress_usage,

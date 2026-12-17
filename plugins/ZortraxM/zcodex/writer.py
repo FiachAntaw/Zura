@@ -55,6 +55,7 @@ def build(gcode: Iterable[str], *, material: str = "Z-ABS", layer_mm: float = 0.
         linear_advance_k=float(cfg.get("LinearAdvanceKFactorModel", 0.0)),
         raft=raft,
         max_z_mm=max_z_mm,
+        top_skin_fan_pct=cfg.get("VT_FanSpeed"),
     )
     result = translate(gcode, opts)
 
